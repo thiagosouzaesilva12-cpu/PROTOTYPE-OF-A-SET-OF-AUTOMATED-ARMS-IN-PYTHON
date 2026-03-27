@@ -1,0 +1,86 @@
+from pymodbus.client import ModbusTcpClient
+import threading
+import time
+
+# Configurações do CLP (Substitua pelos IPs reais da sua rede industrial)
+IP_CLP = '192.168.1.10' 
+PORTA_MODBUS = 502
+
+# Mapeamento de Registradores (Exemplo: %MW0 a %MW5 para os 6 braços)
+# Cada registrador enviará um código de ação (1=Mover, 2=Garrar, 3=Soltar)
+REGISTRADORES_BRACOS = [0, 1, 2, 3, 4, 5]
+
+class BracoIndustrial(threading.Thread):
+    def __init__(self, id_braco, registrador, cliente_modbus):
+        super().__init__()
+        self.id_braco = id_braco
+        self.reg = registrador
+        self.cliente = cliente_modbus
+        self.comando_atual = 0
+        self.ativo = True
+
+    def enviar_ao_clp(self, valor):
+        """Escreve o valor no registrador holding do Altus."""
+        try:
+            # Escreve no registrador específico do braço
+            self.cliente.write_register(self.reg, valor)
+            print(f"[Braço {self.id_braco}] Comando {valor} enviado ao registrador {self.reg}")
+        except Exception as e:
+            print(f"Erro de comunicação no Braço {self.id_braco}: {e}")
+
+    def aguardar_feedback(self):
+        """
+        Lê um registrador de status (ex: %MW10) para confirmar que o 
+        movimento físico terminou antes de prosseguir.
+        """
+        while True:
+            # Supondo que o feedback esteja nos registradores 10 a 15
+            resultado = self.cliente.read_holding_registers(self.reg + 10, 1)
+            if not resultado.isError() and resultado.registers[0] == 1: # 1 = Concluído
+                print(f"[Braço {self.id_braco}] Movimento confirmado pelo CLP.")
+                # Reseta o status para o próximo ciclo
+                self.cliente.write_register(self.reg + 10, 0)
+                break
+            time.sleep(0.1)
+
+    def executar_ciclo(self, codigo_acao):
+        self.enviar_ao_clp(codigo_acao)
+        self.aguardar_feedback()
+
+# Gerenciador de Sincronia
+def sincronizar_producao():
+    cliente = ModbusTcpClient(IP_CLP, port=PORTA_MODBUS)
+    
+    if cliente.connect():
+        print("Conectado ao Altus XP340 com sucesso.")
+        
+        # Criando os objetos dos 6 braços
+        bracos = [BracoIndustrial(i+1, REGISTRADORES_BRACOS[i], cliente) for i in range(6)]
+        
+        try:
+            while True:
+                print("\n--- Iniciando Movimento Sincronizado ---")
+                threads = []
+                
+                # Dispara o comando para todos os braços simultaneamente
+                for b in bracos:
+                    t = threading.Thread(target=b.executar_ciclo, args=(1,)) # Ação 1
+                    threads.append(t)
+                    t.start()
+                
+                # Barreira de Sincronia: Espera todos os 6 terminarem
+                for t in threads:
+                    t.join()
+                
+                print("--- Todos os braços concluíram. Iniciando próximo passo... ---")
+                time.sleep(2) # Intervalo entre ciclos
+                
+        except KeyboardInterrupt:
+            print("Parando sistema...")
+        finally:
+            cliente.close()
+    else:
+        print("Falha ao conectar no IP do CLP.")
+
+if __name__ == "__main__":
+    sincronizar_producao()
